@@ -84,8 +84,8 @@ jobs:
               preset
           )
           preset = re.sub(r'(?m)^launcher_icons/main_192x192\s*=.*$', 'launcher_icons/main_192x192=""', preset)
-          preset = re.sub(r'(?m)^gradle_build/min_sdk\s*=.*$', 'gradle_build/min_sdk="24"', preset)
-          preset = re.sub(r'(?m)^gradle_build/target_sdk\s*=.*$', 'gradle_build/target_sdk="35"', preset)
+          preset = re.sub(r'(?m)^gradle_build/min_sdk\s*=.*$', 'gradle_build/min_sdk=""', preset)
+          preset = re.sub(r'(?m)^gradle_build/target_sdk\s*=.*$', 'gradle_build/target_sdk=""', preset)
           preset_path.write_text(preset, encoding="utf-8")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
