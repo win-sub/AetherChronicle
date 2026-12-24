@@ -65,32 +65,49 @@ jobs:
               wtext = wtext.replace("PixelFactory.get_grass_texture()", "PixelFactory.get_grass_tile()")
               world.write_text(wtext, encoding="utf-8")
 
+          # Dam bao project.godot co import_etc2_astc=true (bat buoc cho Android Godot 4.5) va orientation=4
           project = root / "project.godot"
           ptext = project.read_text(encoding="utf-8-sig")
           ptext, count = re.subn(r"(?m)^window/handheld/orientation\s*=\s*\d+", "window/handheld/orientation=4", ptext)
-          if count == 1:
-              project.write_text(ptext, encoding="utf-8")
+          if "import_etc2_astc" not in ptext:
+              if "[rendering]" in ptext:
+                  ptext = ptext.replace("[rendering]", "[rendering]\n\ntextures/vram_compression/import_etc2_astc=true", 1)
+              else:
+                  ptext += "\n[rendering]\n\ntextures/vram_compression/import_etc2_astc=true\n"
+          else:
+              ptext = re.sub(
+                  r"(?m)^textures/vram_compression/import_etc2_astc\s*=\s*false",
+                  "textures/vram_compression/import_etc2_astc=true",
+                  ptext
+              )
+          project.write_text(ptext, encoding="utf-8")
 
+          # Chuan hoa export_presets.cfg cho Godot 4.5 (khong Gradle, khong INTERNET)
           preset_path = root / "export_presets.cfg"
           preset = preset_path.read_text(encoding="utf-8-sig")
           for setting in ['name="Android"', 'include_filter="*.json"', 'permissions/internet=false']:
               if setting not in preset:
                   raise SystemExit("Thieu cau hinh trong export_presets.cfg: " + setting)
 
-          # Chuan hoa export_presets.cfg de tranh loi SVG launcher icon & SDK rong tren Linux
-          preset = re.sub(
-              r'(?m)^custom_template/debug\s*=.*$',
-              'custom_template/debug="' + str(Path(os.environ["RUNNER_TEMP"]) / "templates/android_debug.apk") + '"',
-              preset
-          )
+          tpl_path = str(Path(os.environ["RUNNER_TEMP"]) / "templates/android_debug.apk")
+          if re.search(r'(?m)^custom_template/debug\s*=', preset):
+              preset = re.sub(r'(?m)^custom_template/debug\s*=.*$', 'custom_template/debug="' + tpl_path + '"', preset)
+          else:
+              preset = preset.replace("[preset.0.options]\n", '[preset.0.options]\n\ncustom_template/debug="' + tpl_path + '"\n', 1)
+
           preset = re.sub(r'(?m)^launcher_icons/main_192x192\s*=.*$', 'launcher_icons/main_192x192=""', preset)
           preset = re.sub(r'(?m)^gradle_build/min_sdk\s*=.*$', 'gradle_build/min_sdk=""', preset)
           preset = re.sub(r'(?m)^gradle_build/target_sdk\s*=.*$', 'gradle_build/target_sdk=""', preset)
           preset_path.write_text(preset, encoding="utf-8")
 
+          print("=== EXPORT_PRESETS.CFG HIEN TAI ===")
+          print(preset)
+          print("=== PROJECT.GODOT [rendering] ===")
+          print(ptext[ptext.find("[rendering]"):] if "[rendering]" in ptext else "(khong co muc [rendering])")
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               print("GAME_DIR=" + str(root), file=env)
-          print("OK: Da kiem tra du 17 file cot loi, 4 JSON va chuan hoa export_presets.cfg.")
+          print("OK: Da chuan hoa project.godot + export_presets.cfg cho Android Godot 4.5.")
           PY
 
       - uses: actions/setup-java@v4
@@ -138,15 +155,6 @@ jobs:
             -storepass android -keypass android -alias androiddebugkey \
             -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
-          # Dam bao JAVA_HOME & SDK_ROOT dung tuyet doi cho Godot 4.5
-          echo "=== KIEM TRA DUONG DAN ==="
-          echo "JAVA_HOME=$JAVA_HOME"
-          ls -d "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/keytool"
-          echo "SDK_ROOT=$SDK_ROOT"
-          ls -d "$SDK_ROOT/platform-tools/adb" "$SDK_ROOT/build-tools/35.0.0/apksigner" "$SDK_ROOT/platforms/android-35"
-          ls -lh "$HOME/.android/debug.keystore"
-
-          # Ghi vao ca editor_settings-4.5.tres va 4.tres de khong lech phien ban
           cat > "$HOME/.config/godot/editor_settings-4.5.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
@@ -158,9 +166,6 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
           cp "$HOME/.config/godot/editor_settings-4.5.tres" "$HOME/.config/godot/editor_settings-4.tres"
-
-          # Khoi dong adb truoc de loai bo canh bao tcp:5037
-          "$SDK_ROOT/platform-tools/adb" start-server || true
 
           echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
@@ -186,9 +191,9 @@ jobs:
           fi
 
           echo "=== 3. XUAT APK ANDROID ==="
-          "$godot" --headless --verbose --export-debug Android "$RUNNER_TEMP/AetherChronicle.apk" 2>&1 | tee "$RUNNER_TEMP/export.log" || {
-            echo "=== CHI TIET LOI EXPORT ==="
-            tail -n 60 "$RUNNER_TEMP/export.log"
+          "$godot" --headless --export-debug Android "$RUNNER_TEMP/AetherChronicle.apk" 2>&1 | tee "$RUNNER_TEMP/export.log" || {
+            echo "=== TOAN BO EXPORT LOG (LOC CANH BAO/LOI) ==="
+            cat "$RUNNER_TEMP/export.log"
             exit 1
           }
           test -s "$RUNNER_TEMP/AetherChronicle.apk"
