@@ -58,7 +58,6 @@ jobs:
                   if not data:
                       raise SystemExit("File JSON bi rong: " + name)
 
-          # Chot an toan neu nguoi dung vo tinh upload lai ban v0.1.1
           world = root / "scripts/world/world_builder.gd"
           factory = (root / "scripts/visual/pixel_factory.gd").read_text(encoding="utf-8-sig")
           wtext = world.read_text(encoding="utf-8-sig")
@@ -72,14 +71,26 @@ jobs:
           if count == 1:
               project.write_text(ptext, encoding="utf-8")
 
-          preset = (root / "export_presets.cfg").read_text(encoding="utf-8-sig")
+          preset_path = root / "export_presets.cfg"
+          preset = preset_path.read_text(encoding="utf-8-sig")
           for setting in ['name="Android"', 'include_filter="*.json"', 'permissions/internet=false']:
               if setting not in preset:
                   raise SystemExit("Thieu cau hinh trong export_presets.cfg: " + setting)
 
+          # Chuan hoa export_presets.cfg de tranh loi SVG launcher icon & SDK rong tren Linux
+          preset = re.sub(
+              r'(?m)^custom_template/debug\s*=.*$',
+              'custom_template/debug="' + str(Path(os.environ["RUNNER_TEMP"]) / "templates/android_debug.apk") + '"',
+              preset
+          )
+          preset = re.sub(r'(?m)^launcher_icons/main_192x192\s*=.*$', 'launcher_icons/main_192x192=""', preset)
+          preset = re.sub(r'(?m)^gradle_build/min_sdk\s*=.*$', 'gradle_build/min_sdk="24"', preset)
+          preset = re.sub(r'(?m)^gradle_build/target_sdk\s*=.*$', 'gradle_build/target_sdk="35"', preset)
+          preset_path.write_text(preset, encoding="utf-8")
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               print("GAME_DIR=" + str(root), file=env)
-          print("OK: Da kiem tra du 17 file cot loi va 4 file JSON.")
+          print("OK: Da kiem tra du 17 file cot loi, 4 JSON va chuan hoa export_presets.cfg.")
           PY
 
       - uses: actions/setup-java@v4
@@ -99,10 +110,11 @@ jobs:
           unzip -q godot.zip
           mv "Godot_v$version-stable_linux.x86_64" godot
           chmod +x godot
-          unzip -q templates.tpz 'templates/android_debug.apk' 'templates/version.txt'
+          unzip -q templates.tpz 'templates/android_debug.apk' 'templates/android_release.apk' 'templates/version.txt'
           target="$HOME/.local/share/godot/export_templates/$version.stable"
           mkdir -p "$target" "$HOME/.config/godot" "$HOME/.android"
           cp templates/* "$target/"
+          ls -lh "$target"
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER=""
@@ -126,6 +138,15 @@ jobs:
             -storepass android -keypass android -alias androiddebugkey \
             -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
+          # Dam bao JAVA_HOME & SDK_ROOT dung tuyet doi cho Godot 4.5
+          echo "=== KIEM TRA DUONG DAN ==="
+          echo "JAVA_HOME=$JAVA_HOME"
+          ls -d "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/keytool"
+          echo "SDK_ROOT=$SDK_ROOT"
+          ls -d "$SDK_ROOT/platform-tools/adb" "$SDK_ROOT/build-tools/35.0.0/apksigner" "$SDK_ROOT/platforms/android-35"
+          ls -lh "$HOME/.android/debug.keystore"
+
+          # Ghi vao ca editor_settings-4.5.tres va 4.tres de khong lech phien ban
           cat > "$HOME/.config/godot/editor_settings-4.5.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
@@ -136,6 +157,11 @@ jobs:
           export/android/debug_keystore_user = "androiddebugkey"
           export/android/debug_keystore_pass = "android"
           EOF
+          cp "$HOME/.config/godot/editor_settings-4.5.tres" "$HOME/.config/godot/editor_settings-4.tres"
+
+          # Khoi dong adb truoc de loai bo canh bao tcp:5037
+          "$SDK_ROOT/platform-tools/adb" start-server || true
+
           echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
@@ -147,15 +173,26 @@ jobs:
           set -euo pipefail
           cd "$GAME_DIR"
           godot="$RUNNER_TEMP/godot"
+
+          echo "=== 1. IMPORT DU AN ==="
           "$godot" --headless --import 2>&1 | tee "$RUNNER_TEMP/import.log"
+
+          echo "=== 2. CHAY THU GAME ==="
           "$godot" --headless --quit-after 30 2>&1 | tee "$RUNNER_TEMP/game.log"
           if grep -E 'SCRIPT ERROR:|Parse Error:|Failed to load|Invalid call|Nonexistent function|Không tìm thấy tệp dữ liệu' \
             "$RUNNER_TEMP/import.log" "$RUNNER_TEMP/game.log"; then
             echo "Phat hien loi script/du lieu khi chay thu!"
             exit 1
           fi
-          "$godot" --headless --export-debug Android "$RUNNER_TEMP/AetherChronicle.apk"
+
+          echo "=== 3. XUAT APK ANDROID ==="
+          "$godot" --headless --verbose --export-debug Android "$RUNNER_TEMP/AetherChronicle.apk" 2>&1 | tee "$RUNNER_TEMP/export.log" || {
+            echo "=== CHI TIET LOI EXPORT ==="
+            tail -n 60 "$RUNNER_TEMP/export.log"
+            exit 1
+          }
           test -s "$RUNNER_TEMP/AetherChronicle.apk"
+          ls -lh "$RUNNER_TEMP/AetherChronicle.apk"
 
       - name: Kiem tra chu ky va quyen offline
         shell: bash
@@ -166,7 +203,7 @@ jobs:
           "$tools/apksigner" verify --verbose "$apk"
           "$tools/aapt" dump permissions "$apk" | tee "$RUNNER_TEMP/permissions.txt"
           if grep -Fq 'android.permission.INTERNET' "$RUNNER_TEMP/permissions.txt"; then
-            echo "CANH BAO: APK debug co quyen INTERNET (can xuat release neu muon chan tuyet doi)."
+            echo "CANH BAO: APK debug co quyen INTERNET."
             exit 1
           fi
 
