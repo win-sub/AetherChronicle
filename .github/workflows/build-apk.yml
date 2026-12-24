@@ -1,0 +1,178 @@
+name: Build AetherChronicle APK
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-apk.yml"
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Kiem tra ZIP va du lieu game
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, re, zipfile
+
+          archives = [p for p in Path(".").iterdir() if p.is_file() and p.suffix.lower() == ".zip"]
+          if len(archives) != 1:
+              raise SystemExit("Can dung 1 file ZIP o thu muc goc kho GitHub (hien co: %d)." % len(archives))
+          folder = Path(os.environ["RUNNER_TEMP"]) / "game"
+          with zipfile.ZipFile(archives[0]) as z:
+              if z.testzip() is not None:
+                  raise SystemExit("File ZIP bi hong, vui long tai lai.")
+              z.extractall(folder)
+          projects = [p for p in folder.rglob("project.godot") if "__MACOSX" not in p.parts]
+          if len(projects) != 1:
+              raise SystemExit("Khong tim thay dung 1 file project.godot trong ZIP.")
+          root = projects[0].parent
+
+          required = [
+              "export_presets.cfg", "icon.svg", "scenes/main.tscn",
+              "scripts/main.gd", "scripts/core/game_state.gd",
+              "scripts/core/save_manager.gd", "scripts/visual/pixel_factory.gd",
+              "scripts/visual/character_rig.gd", "scripts/entities/player.gd",
+              "scripts/entities/npc.gd", "scripts/world/world_builder.gd",
+              "scripts/ui/hud.gd", "scripts/ui/virtual_joystick.gd",
+              "data/classes.json", "data/items.json", "data/npcs.json", "data/maps.json"
+          ]
+          for name in required:
+              path = root / name
+              if not path.is_file():
+                  raise SystemExit("Thieu file bat buoc: " + name)
+              if path.suffix == ".json":
+                  data = json.loads(path.read_text(encoding="utf-8-sig"))
+                  if not data:
+                      raise SystemExit("File JSON bi rong: " + name)
+
+          # Chot an toan neu nguoi dung vo tinh upload lai ban v0.1.1
+          world = root / "scripts/world/world_builder.gd"
+          factory = (root / "scripts/visual/pixel_factory.gd").read_text(encoding="utf-8-sig")
+          wtext = world.read_text(encoding="utf-8-sig")
+          if "func get_grass_tile(" in factory and "func get_grass_texture(" not in factory:
+              wtext = wtext.replace("PixelFactory.get_grass_texture()", "PixelFactory.get_grass_tile()")
+              world.write_text(wtext, encoding="utf-8")
+
+          project = root / "project.godot"
+          ptext = project.read_text(encoding="utf-8-sig")
+          ptext, count = re.subn(r"(?m)^window/handheld/orientation\s*=\s*\d+", "window/handheld/orientation=4", ptext)
+          if count == 1:
+              project.write_text(ptext, encoding="utf-8")
+
+          preset = (root / "export_presets.cfg").read_text(encoding="utf-8-sig")
+          for setting in ['name="Android"', 'include_filter="*.json"', 'permissions/internet=false']:
+              if setting not in preset:
+                  raise SystemExit("Thieu cau hinh trong export_presets.cfg: " + setting)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print("GAME_DIR=" + str(root), file=env)
+          print("OK: Da kiem tra du 17 file cot loi va 4 file JSON.")
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Chuan bi Godot 4.5.1 va Android SDK tren may chu
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          version=4.5.1
+          base="https://github.com/godotengine/godot-builds/releases/download/$version-stable"
+          curl -fL --retry 3 "$base/Godot_v$version-stable_linux.x86_64.zip" -o godot.zip
+          curl -fL --retry 3 "$base/Godot_v$version-stable_export_templates.tpz" -o templates.tpz
+          unzip -q godot.zip
+          mv "Godot_v$version-stable_linux.x86_64" godot
+          chmod +x godot
+          unzip -q templates.tpz 'templates/android_debug.apk' 'templates/version.txt'
+          target="$HOME/.local/share/godot/export_templates/$version.stable"
+          mkdir -p "$target" "$HOME/.config/godot" "$HOME/.android"
+          cp templates/* "$target/"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Khong tim thay sdkmanager trong $SDK_ROOT"
+            exit 1
+          fi
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+          cat > "$HOME/.config/godot/editor_settings-4.5.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$SDK_ROOT"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
+
+      - name: Chay thu headless va xuat APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GAME_DIR"
+          godot="$RUNNER_TEMP/godot"
+          "$godot" --headless --import 2>&1 | tee "$RUNNER_TEMP/import.log"
+          "$godot" --headless --quit-after 30 2>&1 | tee "$RUNNER_TEMP/game.log"
+          if grep -E 'SCRIPT ERROR:|Parse Error:|Failed to load|Invalid call|Nonexistent function|Không tìm thấy tệp dữ liệu' \
+            "$RUNNER_TEMP/import.log" "$RUNNER_TEMP/game.log"; then
+            echo "Phat hien loi script/du lieu khi chay thu!"
+            exit 1
+          fi
+          "$godot" --headless --export-debug Android "$RUNNER_TEMP/AetherChronicle.apk"
+          test -s "$RUNNER_TEMP/AetherChronicle.apk"
+
+      - name: Kiem tra chu ky va quyen offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$SDK_ROOT/build-tools/35.0.0"
+          apk="$RUNNER_TEMP/AetherChronicle.apk"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump permissions "$apk" | tee "$RUNNER_TEMP/permissions.txt"
+          if grep -Fq 'android.permission.INTERNET' "$RUNNER_TEMP/permissions.txt"; then
+            echo "CANH BAO: APK debug co quyen INTERNET (can xuat release neu muon chan tuyet doi)."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AetherChronicle-Android
+          path: ${{ runner.temp }}/AetherChronicle.apk
+          if-no-files-found: error
+          retention-days: 7
